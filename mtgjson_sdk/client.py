@@ -276,9 +276,10 @@ class MtgjsonSDK:
     def refresh(self) -> bool:
         """Check for new MTGJSON data and reset internal state if stale.
 
-        Compares the local cached version against Meta.json on the CDN.
-        If a newer version is available, clears the DuckDB view registry
-        and resets all lazy query objects so the next access re-downloads
+        Re-fetches Meta.json from the CDN and compares it against the
+        version each cached file was downloaded at. If any cached file is
+        out of date, clears the DuckDB view registry and resets all lazy
+        query objects so the next access re-downloads the stale files
         and re-registers fresh data.
 
         Returns True if data was stale (and state was reset), False if
@@ -286,6 +287,7 @@ class MtgjsonSDK:
         (web servers, bots) to pick up new MTGJSON releases without
         restarting.
         """
+        self._cache.reset_remote_version()
         if not self._cache.is_stale():
             return False
 

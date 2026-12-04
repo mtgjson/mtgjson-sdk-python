@@ -30,9 +30,7 @@ def test_raw_sql_with_params(sdk_offline):
 
 
 def test_refresh_not_stale(sdk_offline):
-    """refresh() returns False when cache is not stale (offline + version set)."""
-    # Write a version file so is_stale() returns False in offline mode
-    sdk_offline._cache._save_version("5.0.0+test")
+    """refresh() returns False offline: the CDN version can't be checked."""
     result = sdk_offline.refresh()
     assert result is False
 
@@ -281,9 +279,8 @@ def test_export_db_no_views(tmp_path):
             conn.close()
 
 
-def test_refresh_stale_with_no_version(tmp_path):
-    """refresh() returns True when no version.txt exists (stale)."""
+def test_refresh_empty_cache_not_stale(tmp_path):
+    """refresh() returns False on an empty cache: nothing cached is stale."""
     with MtgjsonSDK(cache_dir=tmp_path / "cache", offline=True) as sdk:
-        # No version.txt → is_stale() returns True
         result = sdk.refresh()
-        assert result is True
+        assert result is False
