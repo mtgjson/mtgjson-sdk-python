@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -15,12 +16,27 @@ from .config import CDN_BASE, JSON_FILES, META_URL, PARQUET_FILES, default_cache
 
 logger = logging.getLogger("mtgjson_sdk")
 
+#: Per-file version manifest kept in the cache directory. Maps each cached
+#: CDN filename to the MTGJSON version it was downloaded at.
+VERSIONS_FILE = "versions.json"
+
+
+class _Download:
+    """An in-flight download that other threads can wait on."""
+
+    __slots__ = ("done", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.error: BaseException | None = None
+
 
 class CacheManager:
     """Downloads and caches MTGJSON data files from the CDN.
 
-    Checks Meta.json for version changes and re-downloads when stale.
-    Individual files are downloaded lazily on first access.
+    Checks Meta.json for version changes and re-downloads each file whose
+    recorded version no longer matches the CDN. Individual files are
+    downloaded lazily on first access.
     """
 
     def __init__(
@@ -49,8 +65,9 @@ class CacheManager:
         self._client: httpx.Client | None = None
         self._remote_version: str | None = None
         self._on_progress = on_progress
-        self._in_flight: dict[str, threading.Event] = {}
+        self._in_flight: dict[str, _Download] = {}
         self._in_flight_lock = threading.Lock()
+        self._versions_lock = threading.Lock()
 
     @property
     def client(self) -> httpx.Client:
@@ -65,17 +82,48 @@ class CacheManager:
             self._client.close()
             self._client = None
 
-    def _local_version(self) -> str | None:
-        version_file = self.cache_dir / "version.txt"
-        if version_file.exists():
-            return version_file.read_text().strip()
-        return None
+    def _load_versions(self) -> dict[str, str]:
+        """Read the per-file version manifest.
 
-    def _save_version(self, version: str) -> None:
-        (self.cache_dir / "version.txt").write_text(version)
+        A missing or unreadable manifest yields an empty dict, so every
+        file is treated as unversioned.
+        """
+        try:
+            data = json.loads(
+                (self.cache_dir / VERSIONS_FILE).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _file_version(self, filename: str) -> str | None:
+        """Version recorded for a cached file, or None if there is none."""
+        return self._load_versions().get(filename)
+
+    def _save_file_version(self, filename: str, version: str) -> None:
+        """Record the version a file was downloaded at.
+
+        The manifest is re-read first so entries written by other
+        processes are preserved, and replaced atomically.
+        """
+        path = self.cache_dir / VERSIONS_FILE
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with self._versions_lock:
+            versions = self._load_versions()
+            versions[filename] = version
+            try:
+                tmp.write_text(
+                    json.dumps(versions, indent=2, sort_keys=True), encoding="utf-8"
+                )
+                os.replace(tmp, path)
+            except OSError as e:
+                logger.warning("Failed to write cache version manifest: %s", e)
+                tmp.unlink(missing_ok=True)
 
     def remote_version(self) -> str | None:
         """Fetch the current MTGJSON version from Meta.json on the CDN.
+
+        The result is cached until :meth:`reset_remote_version` is called.
 
         Returns:
             Version string (e.g. ``"5.2.2+20240101"``), or None if
@@ -97,20 +145,29 @@ class CacheManager:
             logger.warning("Failed to fetch MTGJSON version from CDN")
             return None
 
+    def reset_remote_version(self) -> None:
+        """Forget the cached CDN version so the next check re-fetches it."""
+        self._remote_version = None
+
     def is_stale(self) -> bool:
-        """Check if local cache is out of date compared to the CDN.
+        """Check if any cached data file is out of date compared to the CDN.
+
+        Files that are not cached are ignored (they are downloaded on
+        demand), so an empty cache is never stale.
 
         Returns:
-            True if there is no local cache or the CDN has a newer version.
-            False if up to date or if the CDN is unreachable.
+            True if at least one cached file was downloaded at a version
+            other than the CDN's current one. False if everything cached
+            is up to date or if the CDN version cannot be determined.
         """
-        local = self._local_version()
-        if local is None:
-            return True
         remote = self.remote_version()
         if remote is None:
             return False  # Can't check, assume fresh
-        return local != remote
+        versions = self._load_versions()
+        return any(
+            versions.get(filename) != remote and (self.cache_dir / filename).exists()
+            for filename in (*PARQUET_FILES.values(), *JSON_FILES.values())
+        )
 
     def _download_file(self, filename: str, dest: Path) -> None:
         """Download a single file from the CDN.
@@ -141,36 +198,62 @@ class CacheManager:
             tmp_dest.unlink(missing_ok=True)
             raise
 
-    def _ensure_file(self, filename: str, local_path: Path) -> Path:
+    def _fetch_file(self, filename: str, local_path: Path, version: str | None) -> None:
         """Deduplicated download: if another thread is already downloading
-        the same file, block until it finishes instead of starting a second
-        download.
+        the same file, block until it finishes (and share its outcome)
+        instead of starting a second download. On success the file is
+        recorded in the manifest at *version*.
         """
         with self._in_flight_lock:
-            event = self._in_flight.get(filename)
-            if event is not None:
-                # Another thread is downloading — wait for it
-                pass
-            else:
-                event = threading.Event()
-                self._in_flight[filename] = event
-                event = None  # signals "we are the downloader"
+            download = self._in_flight.get(filename)
+            owner = download is None
+            if download is None:
+                download = self._in_flight[filename] = _Download()
 
-        if event is not None:
+        if not owner:
             # Wait for the in-flight download to finish
-            event.wait()
-            return local_path
+            download.done.wait()
+            if download.error is not None:
+                raise download.error
+            return
 
         try:
             self._download_file(filename, local_path)
-            version = self.remote_version()
             if version:
-                self._save_version(version)
+                self._save_file_version(filename, version)
+        except BaseException as e:
+            download.error = e
+            raise
         finally:
             with self._in_flight_lock:
-                evt = self._in_flight.pop(filename, None)
-                if evt is not None:
-                    evt.set()
+                self._in_flight.pop(filename, None)
+            download.done.set()
+
+    def _ensure(self, kind: str, filename: str) -> Path:
+        """Return the local path of a CDN file, downloading it when it is
+        missing or when its recorded version differs from the CDN's.
+
+        Staleness is tracked per file, so refreshing one file never marks
+        the others as current.
+        """
+        local_path = self.cache_dir / filename
+        exists = local_path.exists()
+
+        if self.offline:
+            if exists:
+                return local_path
+            raise FileNotFoundError(
+                f"{kind} file {filename} not cached and offline mode is enabled"
+            )
+
+        # The version is captured before downloading: if the CDN publishes a
+        # new build mid-download the file is recorded at the older version and
+        # simply re-fetched on the next check, never mislabelled as newer.
+        remote = self.remote_version()
+        stale = remote is not None and self._file_version(filename) != remote
+
+        if not exists or stale:
+            self._fetch_file(filename, local_path, remote)
         return local_path
 
     def ensure_parquet(self, view_name: str) -> Path:
@@ -186,17 +269,7 @@ class CacheManager:
             FileNotFoundError: If offline and the file is not cached.
             KeyError: If *view_name* is not a known parquet file.
         """
-        filename = PARQUET_FILES[view_name]
-        local_path = self.cache_dir / filename
-        if not local_path.exists() or self.is_stale():
-            if self.offline:
-                if local_path.exists():
-                    return local_path
-                raise FileNotFoundError(
-                    f"Parquet file {filename} not cached and offline mode is enabled"
-                )
-            self._ensure_file(filename, local_path)
-        return local_path
+        return self._ensure("Parquet", PARQUET_FILES[view_name])
 
     def ensure_json(self, name: str) -> Path:
         """Ensure a JSON file is cached locally, downloading if needed.
@@ -211,17 +284,7 @@ class CacheManager:
             FileNotFoundError: If offline and the file is not cached.
             KeyError: If *name* is not a known JSON file.
         """
-        filename = JSON_FILES[name]
-        local_path = self.cache_dir / filename
-        if not local_path.exists() or self.is_stale():
-            if self.offline:
-                if local_path.exists():
-                    return local_path
-                raise FileNotFoundError(
-                    f"JSON file {filename} not cached and offline mode is enabled"
-                )
-            self._ensure_file(filename, local_path)
-        return local_path
+        return self._ensure("JSON", JSON_FILES[name])
 
     def load_json(self, name: str) -> dict:
         """Load and parse a JSON file (handles .gz transparently).
